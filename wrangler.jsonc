@@ -14,7 +14,7 @@
     {
       "binding": "DB",
       "database_name": "asg-research",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "43a88484-2f5f-4c9d-ac63-3cc097d92804",
       "migrations_dir": "migrations"
     }
   ],
