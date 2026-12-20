@@ -1,0 +1,298 @@
+name: CI/CD
+
+# DISABLED FOR NOW.
+# The pipeline is intentionally inert until the project is ready to ship.
+# To activate it later:
+#   1. Uncomment the pull_request and push triggers below.
+#   2. Set the repository variable PIPELINE_ENABLED to true
+#      (Settings -> Secrets and variables -> Actions -> Variables).
+#   3. Provide these repository secrets:
+#        CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID
+#      plus release signing secrets if signed mobile builds are required.
+#   4. If "main" is protected, allow GitHub Actions to push the release
+#      commit/tag or use a PAT with contents:write.
+
+on:
+  # pull_request:
+  #   branches: [main]
+  # push:
+  #   branches: [main]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+  pull-requests: write
+  security-events: write
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: "22"
+  GO_VERSION: "1.22"
+
+jobs:
+  web:
+    name: Web · lint, test, build, audit
+    if: ${{ vars.PIPELINE_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run test --if-present
+      - run: npm run build
+      - name: Dependency audit
+        run: npm audit --audit-level=high
+
+  security:
+    name: Security · CodeQL and dependency review
+    if: ${{ vars.PIPELINE_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@v4
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+      - uses: github/codeql-action/analyze@v3
+
+  desktop:
+    name: Desktop · vet, test, build, vulncheck
+    if: ${{ vars.PIPELINE_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Install Fyne Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev
+      - run: go mod tidy
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go build ./...
+      - name: Dependency vulnerability scan
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+  mobile:
+    name: Mobile · analyze, test
+    if: ${{ vars.PIPELINE_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+
+  version:
+    name: SemVer · bump version and tag
+    if: ${{ vars.PIPELINE_ENABLED == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [web, security, desktop, mobile]
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.semver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Calculate next semantic version
+        id: semver
+        uses: paulhatch/semantic-version@v5.4.0
+        with:
+          tag_prefix: v
+          major_pattern: "/!:|BREAKING CHANGE:/"
+          minor_pattern: "/feat(\\(.+\\))?:/"
+          version_format: "${major}.${minor}.${patch}"
+          search_commit_body: true
+          user_format_type: json
+      - name: Update package.json and mobile pubspec
+        run: node scripts/set-version.mjs "${{ steps.semver.outputs.version }}" "${{ github.run_number }}"
+      - name: Commit, tag and push
+        env:
+          VERSION: ${{ steps.semver.outputs.version }}
+        run: |
+          TAG="v${VERSION}"
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Tag ${TAG} already exists; skipping tag creation."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json mobile/pubspec.yaml
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): ${TAG}"
+          fi
+          git tag -a "${TAG}" -m "${TAG}"
+          git push origin "HEAD:main" --follow-tags
+
+  deploy-web:
+    name: Deploy web · Cloudflare
+    if: ${{ vars.PIPELINE_ENABLED == 'true' && needs.version.outputs.version != '' }}
+    needs: [version]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.version.outputs.version }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - name: Build and deploy with OpenNext
+        run: npm run deploy:cf
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+  release-desktop:
+    name: Release desktop · ${{ matrix.target }}
+    if: ${{ vars.PIPELINE_ENABLED == 'true' && needs.version.outputs.version != '' }}
+    needs: [version]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-amd64
+            binary: research-process-desktop
+          - os: windows-latest
+            target: windows-amd64
+            binary: research-process-desktop.exe
+          - os: macos-latest
+            target: macos
+            binary: research-process-desktop
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.version.outputs.version }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Install Fyne Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev
+      - name: Add MinGW to PATH
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: echo "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build
+        working-directory: desktop
+        shell: bash
+        run: |
+          mkdir -p ../dist
+          go mod tidy
+          go build -trimpath -ldflags "-s -w -X main.version=${{ needs.version.outputs.version }}" -o "../dist/${{ matrix.binary }}" .
+      - name: Archive
+        shell: bash
+        run: |
+          cd dist
+          tar -czf "research-process-desktop-${{ matrix.target }}-v${{ needs.version.outputs.version }}.tar.gz" "${{ matrix.binary }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: research-process-desktop-${{ matrix.target }}-v${{ needs.version.outputs.version }}
+          path: dist/research-process-desktop-${{ matrix.target }}-v${{ needs.version.outputs.version }}.tar.gz
+          if-no-files-found: error
+
+  release-mobile:
+    name: Release mobile · ${{ matrix.platform }}
+    if: ${{ vars.PIPELINE_ENABLED == 'true' && needs.version.outputs.version != '' }}
+    needs: [version]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: android
+          - os: macos-latest
+            platform: ios
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.version.outputs.version }}
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Generate platform scaffolding
+        run: flutter create --platforms=${{ matrix.platform }} .
+      - run: flutter pub get
+      - name: Build Android release
+        if: matrix.platform == 'android'
+        run: |
+          flutter build apk --release
+          flutter build appbundle --release
+      - name: Upload Android artifacts
+        if: matrix.platform == 'android'
+        uses: actions/upload-artifact@v4
+        with:
+          name: research-process-mobile-android-v${{ needs.version.outputs.version }}
+          path: |
+            mobile/build/app/outputs/flutter-apk/app-release.apk
+            mobile/build/app/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+      - name: Build iOS release (unsigned)
+        if: matrix.platform == 'ios'
+        run: flutter build ios --release --no-codesign
+      - name: Archive iOS app
+        if: matrix.platform == 'ios'
+        run: |
+          mkdir -p ../dist
+          cd build/ios/iphoneos
+          zip -r "$GITHUB_WORKSPACE/dist/research-process-mobile-ios-v${{ needs.version.outputs.version }}.zip" Runner.app
+      - name: Upload iOS artifact
+        if: matrix.platform == 'ios'
+        uses: actions/upload-artifact@v4
+        with:
+          name: research-process-mobile-ios-v${{ needs.version.outputs.version }}
+          path: dist/research-process-mobile-ios-v${{ needs.version.outputs.version }}.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    if: ${{ vars.PIPELINE_ENABLED == 'true' && needs.version.outputs.version != '' }}
+    needs: [version, release-desktop, release-mobile]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.version.outputs.version }}
+          name: v${{ needs.version.outputs.version }}
+          generate_release_notes: true
+          files: artifacts/**/*

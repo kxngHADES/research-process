@@ -12,6 +12,11 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Generated and non-JS app folders:
+    ".open-next/**",
+    ".wrangler/**",
+    "desktop/**",
+    "mobile/**",
   ]),
 ]);
 

@@ -12,6 +12,8 @@
 
 # testing
 /coverage
+/test-results/
+/playwright-report/
 
 # next.js
 /.next/
@@ -32,10 +34,32 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+!.env.example
 
 # vercel
 .vercel
 
+# cloudflare / opennext
+/.open-next/
+/.wrangler/
+
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# go / desktop
+/desktop/bin/
+/desktop/*.exe
+
+# flutter / mobile
+/mobile/.dart_tool/
+/mobile/build/
+/mobile/.flutter-plugins
+/mobile/.flutter-plugins-dependencies
+/mobile/android/local.properties
+/mobile/ios/Flutter/ephemeral/
+/mobile/ios/Pods/
+/mobile/ios/.symlinks/
+/mobile/macos/Flutter/ephemeral/
+/mobile/windows/flutter/ephemeral/
+/mobile/linux/flutter/ephemeral/
